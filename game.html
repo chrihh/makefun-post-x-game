@@ -1,0 +1,408 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>Star Hop — one prompt, one button</title>
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; background: #0b0620; overflow: hidden; }
+  canvas { display: block; margin: 0 auto; touch-action: none; }
+</style>
+</head>
+<body>
+<canvas id="game" width="1080" height="1920"></canvas>
+<script>
+'use strict';
+/*
+ * STAR HOP — a one-button arcade game built from one prompt.
+ *
+ * You are Nova, a little comet. Tap (or press Space) to flap.
+ * Dodge the asteroids, grab the stars. Every star is +5, every
+ * asteroid you clear is +1. One button, one score chase.
+ *
+ * Modes (query params):
+ *   ?demo=1   autopilot flies for you, restarts itself after a crash
+ *   ?t=<ms>   capture mode: render the deterministic state at <ms>
+ *              (no animation loop; call window.__renderAt(t) to re-render)
+ */
+const W = 1080, H = 1920;
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+
+const params = new URLSearchParams(location.search);
+const DEMO = params.get('demo') === '1';
+const CAPTURE = params.has('t');
+
+// Seeded RNG so capture mode is perfectly reproducible.
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+const GRAVITY = 2600;      // px/s^2 pulling Nova down
+const FLAP = -880;         // px/s kick on every tap
+const SCROLL0 = 340;       // px/s world speed at the start
+const GAP0 = 520;          // px gap between asteroid pairs at the start
+const SPAWN_EVERY = 900;   // px between asteroid pairs
+const PLAYER_X = 300;
+
+const state = {
+  mode: 'title',           // 'title' | 'play' | 'over'
+  time: 0,                 // simulated ms since run start
+  y: 900, vy: 0,           // Nova's position / vertical speed
+  rot: 0, flapAnim: 0,
+  scroll: 0,               // world scroll in px
+  speed: SCROLL0,
+  score: 0, best: 0,
+  pipes: [],               // asteroid pairs: {x, gapY, gapH, starY, starGot, passed}
+  stars: [],               // background twinkles: {x, y, r, phase, speed}
+  parts: [],               // burst particles
+  overAt: 0,
+};
+
+let rng = mulberry32(20261201);
+
+function resetRun() {
+  rng = mulberry32(20261201);
+  state.mode = 'play';
+  state.time = 0;
+  state.y = 900; state.vy = 0; state.rot = 0; state.flapAnim = 0;
+  state.scroll = 0; state.speed = SCROLL0;
+  state.score = 0;
+  state.pipes = [];
+  state.parts = [];
+  state.stars = [];
+  for (let i = 0; i < 130; i++) {
+    state.stars.push({
+      x: rng() * W, y: rng() * H * 0.75,
+      r: 1 + rng() * 3.2, phase: rng() * 6.28, speed: 0.6 + rng() * 2.2,
+    });
+  }
+  spawnPipe(W + 200);
+}
+
+function gapH() { return Math.max(420, GAP0 - state.score * 2); }
+
+function spawnPipe(x) {
+  const gh = gapH();
+  const gapY = 420 + rng() * (H - 900 - gh);
+  state.pipes.push({
+    x, gapY, gapH: gh,
+    starY: gapY + gh / 2 + (rng() - 0.5) * gh * 0.4,
+    starGot: false, passed: false,
+  });
+}
+
+function flap() {
+  if (state.mode === 'title') { resetRun(); return; }
+  if (state.mode === 'over') {
+    if (state.time - state.overAt > 600) resetRun();
+    return;
+  }
+  state.vy = FLAP;
+  state.flapAnim = 1;
+}
+
+function burst(x, y, color, n) {
+  for (let i = 0; i < n; i++) {
+    const a = rng() * 6.283, sp = 120 + rng() * 420;
+    state.parts.push({ x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, life: 0.7 + rng() * 0.5, color });
+  }
+}
+
+function step(dt) { // dt in seconds
+  state.time += dt * 1000;
+  const t = state.time / 1000;
+  state.flapAnim = Math.max(0, state.flapAnim - dt * 4);
+
+  // Twinkle the background stars.
+  for (const s of state.stars) s.phase += dt * s.speed;
+
+  // Particles always drift.
+  for (const p of state.parts) {
+    p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 500 * dt; p.life -= dt;
+  }
+  state.parts = state.parts.filter(p => p.life > 0);
+
+  // Autopilot restarts itself after a crash so demo footage keeps flowing.
+  if (DEMO && state.mode === 'over' && state.time - state.overAt > 900) resetRun();
+
+  if (state.mode !== 'play') return;
+
+  state.speed = SCROLL0 + Math.min(260, state.score * 6);
+  state.scroll += state.speed * dt;
+  state.vy = Math.min(1200, state.vy + GRAVITY * dt);
+  state.y += state.vy * dt;
+  state.rot = Math.max(-0.45, Math.min(1.1, state.vy / 1100));
+
+  // Autopilot: steer toward the next gap's centre. Chain flaps to climb
+  // when the next gap sits well above Nova; let gravity do the falling.
+  // "Next" is the first pair still overlapping Nova's x-range: a pair
+  // whose right edge has not yet cleared her counts, even once scored.
+  if (DEMO) {
+    const next = state.pipes.find(p => p.x + 150 > PLAYER_X - 34);
+    const target = next ? next.gapY + next.gapH / 2 : 800;
+    if (state.y > target - 30 && state.vy > -350) flap();
+  }
+
+  // Move the world, spawn ahead, drop behind.
+  for (const p of state.pipes) p.x -= state.speed * dt;
+  const last = state.pipes[state.pipes.length - 1];
+  if (!last || last.x < W + 120 - SPAWN_EVERY) spawnPipe(W + 120);
+  state.pipes = state.pipes.filter(p => p.x > -260);
+
+  // Collisions and scoring.
+  const pr = 34; // Nova's hit radius
+  for (const p of state.pipes) {
+    if (!p.passed && p.x + 90 < PLAYER_X - pr) { p.passed = true; state.score += 1; }
+    if (!p.starGot && Math.abs(p.x + 30 - PLAYER_X) < 70 && Math.abs(p.starY - state.y) < 70) {
+      p.starGot = true; state.score += 5;
+      burst(PLAYER_X, p.starY, '#ffd94a', 16);
+    }
+    const inX = PLAYER_X + pr > p.x && PLAYER_X - pr < p.x + 150;
+    if (inX && (state.y - pr < p.gapY || state.y + pr > p.gapY + p.gapH)) {
+      crash(); return;
+    }
+  }
+  if (state.y + pr >= H - 130 || state.y - pr <= 0) { crash(); return; }
+}
+
+function crash() {
+  state.mode = 'over';
+  state.overAt = state.time;
+  state.best = Math.max(state.best, state.score);
+  state.lastCrash = {
+    t: Math.round(state.time), y: Math.round(state.y), vy: Math.round(state.vy),
+    score: state.score,
+    pipes: state.pipes.map(p => ({ x: Math.round(p.x), gapY: Math.round(p.gapY), gapH: Math.round(p.gapH) })),
+  };
+  burst(PLAYER_X, state.y, '#ff7a59', 26);
+  burst(PLAYER_X, state.y, '#ffd94a', 18);
+}
+
+// ---------- drawing ----------
+
+function drawStar(cx, cy, r, color, alpha) {
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  for (let i = 0; i < 8; i++) {
+    const a = (i * Math.PI) / 4 - Math.PI / 2;
+    const rr = i % 2 === 0 ? r : r * 0.38;
+    ctx[i === 0 ? 'moveTo' : 'lineTo'](cx + Math.cos(a) * rr, cy + Math.sin(a) * rr);
+  }
+  ctx.closePath(); ctx.fill();
+  ctx.restore();
+}
+
+function drawAsteroid(x, y, w, h, top) {
+  const g = ctx.createLinearGradient(x, 0, x + w, 0);
+  g.addColorStop(0, '#3a3355'); g.addColorStop(0.5, '#241d3d'); g.addColorStop(1, '#17122a');
+  ctx.fillStyle = g;
+  ctx.beginPath();
+  if (top) {
+    ctx.roundRect(x, -20, w, h + 20, [0, 0, 26, 26]);
+  } else {
+    ctx.roundRect(x, y, w, h + 20, [26, 26, 0, 0]);
+  }
+  ctx.fill();
+  // crater dots
+  ctx.fillStyle = 'rgba(255,255,255,0.08)';
+  const seed = Math.floor(x / 50) + (top ? 7 : 3);
+  for (let i = 0; i < 5; i++) {
+    const cx = x + 25 + ((seed * 37 + i * 61) % (w - 50));
+    const cy = y + 40 + ((seed * 53 + i * 47) % Math.max(60, h - 80));
+    ctx.beginPath(); ctx.arc(cx, cy, 12 + ((i * 13) % 18), 0, 6.283); ctx.fill();
+  }
+  // Glowing rim at the gap edge, and a light edge so the columns read as rock.
+  ctx.fillStyle = '#ff5fa2';
+  ctx.fillRect(x, top ? y + h - 8 : y, w, 8);
+  ctx.fillStyle = 'rgba(255,255,255,0.10)';
+  ctx.fillRect(x + 8, top ? 0 : y + 8, 10, top ? h : h - 8);
+}
+
+function draw() {
+  const t = state.time / 1000;
+  // Night sky.
+  const sky = ctx.createLinearGradient(0, 0, 0, H);
+  sky.addColorStop(0, '#12082e'); sky.addColorStop(0.55, '#2a1150'); sky.addColorStop(1, '#4a1a5e');
+  ctx.fillStyle = sky; ctx.fillRect(0, 0, W, H);
+
+  // Moon.
+  const mx = 830, my = 260;
+  const mg = ctx.createRadialGradient(mx, my, 20, mx, my, 190);
+  mg.addColorStop(0, 'rgba(255,244,200,0.9)'); mg.addColorStop(0.25, 'rgba(255,244,200,0.25)'); mg.addColorStop(1, 'rgba(255,244,200,0)');
+  ctx.fillStyle = mg; ctx.beginPath(); ctx.arc(mx, my, 190, 0, 6.283); ctx.fill();
+  ctx.fillStyle = '#ffedbe'; ctx.beginPath(); ctx.arc(mx, my, 88, 0, 6.283); ctx.fill();
+  ctx.fillStyle = 'rgba(220,190,130,0.5)';
+  ctx.beginPath(); ctx.arc(mx - 28, my - 18, 16, 0, 6.283); ctx.fill();
+  ctx.beginPath(); ctx.arc(mx + 24, my + 26, 11, 0, 6.283); ctx.fill();
+
+  // Twinkling stars.
+  for (const s of state.stars) {
+    drawStar(s.x, s.y, s.r, '#ffffff', 0.35 + 0.65 * Math.abs(Math.sin(s.phase)));
+  }
+
+  // Parallax hills.
+  ctx.fillStyle = '#1b0f38';
+  ctx.beginPath(); ctx.moveTo(0, H - 130);
+  for (let x = 0; x <= W; x += 90) {
+    ctx.lineTo(x, H - 130 - 60 * Math.sin((x + state.scroll * 0.25) / 260));
+  }
+  ctx.lineTo(W, H); ctx.lineTo(0, H); ctx.fill();
+
+  // Asteroid pairs and their stars.
+  for (const p of state.pipes) {
+    drawAsteroid(p.x, 0, 150, p.gapY, true);
+    drawAsteroid(p.x, p.gapY + p.gapH, 150, H - (p.gapY + p.gapH), false);
+    if (!p.starGot) drawStar(p.x + 75, p.starY, 30 + 5 * Math.sin(t * 5), '#ffd94a', 0.95);
+  }
+
+  // Ground.
+  ctx.fillStyle = '#160b2e'; ctx.fillRect(0, H - 130, W, 130);
+  ctx.fillStyle = '#ff5fa2'; ctx.fillRect(0, H - 130, W, 6);
+
+  // Nova the comet.
+  const px = PLAYER_X, py = state.y;
+  const flame = 46 + state.flapAnim * 40 + Math.sin(t * 30) * 8;
+  const fg = ctx.createLinearGradient(px - 40, 0, px - 40 - flame, 0);
+  fg.addColorStop(0, 'rgba(255,190,80,0.95)'); fg.addColorStop(1, 'rgba(255,95,162,0)');
+  ctx.fillStyle = fg;
+  ctx.beginPath();
+  ctx.moveTo(px - 30, py - 14); ctx.lineTo(px - 40 - flame, py); ctx.lineTo(px - 30, py + 14);
+  ctx.closePath(); ctx.fill();
+
+  ctx.save();
+  ctx.translate(px, py); ctx.rotate(state.rot);
+  const bg = ctx.createRadialGradient(-8, -10, 6, 0, 0, 40);
+  bg.addColorStop(0, '#fff6d8'); bg.addColorStop(0.6, '#ffb84d'); bg.addColorStop(1, '#ff5f6e');
+  ctx.fillStyle = bg;
+  ctx.beginPath(); ctx.arc(0, 0, 34, 0, 6.283); ctx.fill();
+  // eye
+  ctx.fillStyle = '#241533';
+  ctx.beginPath(); ctx.arc(13, -8, 7.5, 0, 6.283); ctx.fill();
+  ctx.fillStyle = '#fff';
+  ctx.beginPath(); ctx.arc(15.5, -10.5, 2.6, 0, 6.283); ctx.fill();
+  // wing
+  ctx.fillStyle = '#ff5fa2';
+  ctx.beginPath(); ctx.moveTo(-6, 6); ctx.quadraticCurveTo(-34, 26 + state.flapAnim * 22, -44, 34); ctx.quadraticCurveTo(-14, 30, -2, 16); ctx.closePath(); ctx.fill();
+  ctx.restore();
+
+  // Particles.
+  for (const p of state.parts) {
+    ctx.globalAlpha = Math.max(0, p.life);
+    ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(p.x, p.y, 6, 0, 6.283); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  // HUD: score on a soft pill so it stays readable over the asteroids.
+  if (state.mode === 'play') {
+    const label = String(state.score);
+    ctx.font = '900 150px system-ui, sans-serif';
+    const tw = ctx.measureText(label).width;
+    ctx.fillStyle = 'rgba(12,5,30,0.45)';
+    ctx.beginPath();
+    ctx.roundRect(W / 2 - tw / 2 - 46, 96, tw + 92, 196, 98);
+    ctx.fill();
+    ctx.textAlign = 'center';
+    ctx.lineWidth = 12; ctx.strokeStyle = 'rgba(20,8,40,0.85)';
+    ctx.strokeText(label, W / 2, 250);
+    ctx.fillStyle = '#fff'; ctx.fillText(label, W / 2, 250);
+  }
+
+  if (state.mode === 'title') {
+    ctx.textAlign = 'center';
+    ctx.font = '900 148px system-ui, sans-serif';
+    ctx.fillStyle = '#ffd94a';
+    ctx.shadowColor = 'rgba(255,95,162,0.9)'; ctx.shadowBlur = 42;
+    ctx.fillText('STAR HOP', W / 2, 620);
+    ctx.shadowBlur = 0;
+    ctx.font = '600 44px system-ui, sans-serif';
+    ctx.fillStyle = '#fff';
+    ctx.fillText('One prompt. One button.', W / 2, 720);
+    ctx.fillText('One very busy agent.', W / 2, 790);
+    const pulse = 0.6 + 0.4 * Math.sin(t * 4);
+    ctx.globalAlpha = pulse;
+    ctx.font = '800 54px system-ui, sans-serif';
+    ctx.fillStyle = '#ff5fa2';
+    ctx.fillText('TAP OR PRESS SPACE', W / 2, 1080);
+    ctx.globalAlpha = 1;
+    ctx.font = '500 38px system-ui, sans-serif';
+    ctx.fillStyle = 'rgba(255,255,255,0.75)';
+    ctx.fillText('Dodge the asteroids · Grab the stars', W / 2, 1180);
+  }
+
+  if (state.mode === 'over') {
+    ctx.fillStyle = 'rgba(10,4,28,0.55)'; ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.font = '900 132px system-ui, sans-serif';
+    ctx.fillStyle = '#ff5f6e';
+    ctx.shadowColor = 'rgba(0,0,0,0.6)'; ctx.shadowBlur = 30;
+    ctx.fillText('GAME OVER', W / 2, 700);
+    ctx.shadowBlur = 0;
+    ctx.font = '900 200px system-ui, sans-serif';
+    ctx.fillStyle = '#fff';
+    ctx.fillText(String(state.score), W / 2, 960);
+    ctx.font = '600 46px system-ui, sans-serif';
+    ctx.fillStyle = '#ffd94a';
+    ctx.fillText('BEST  ' + state.best, W / 2, 1060);
+    const pulse = 0.6 + 0.4 * Math.sin(t * 4);
+    ctx.globalAlpha = pulse;
+    ctx.font = '800 52px system-ui, sans-serif';
+    ctx.fillStyle = '#fff';
+    ctx.fillText('TAP TO FLY AGAIN', W / 2, 1220);
+    ctx.globalAlpha = 1;
+  }
+}
+
+// ---------- run ----------
+
+function fit() {
+  const s = Math.min(innerWidth / W, innerHeight / H);
+  canvas.style.width = (W * s) + 'px';
+  canvas.style.height = (H * s) + 'px';
+}
+addEventListener('resize', fit); fit();
+
+addEventListener('keydown', e => {
+  if (e.code === 'Space' || e.code === 'ArrowUp' || e.code === 'KeyR') { e.preventDefault(); flap(); }
+});
+addEventListener('pointerdown', e => { e.preventDefault(); flap(); });
+
+// Deterministic capture: reset, step in fixed 1/60s increments to t ms, render once.
+window.__renderAt = function (t) {
+  resetRun();
+  const steps = Math.round(t / (1000 / 60));
+  for (let i = 0; i < steps; i++) step(1 / 60);
+  draw();
+};
+
+// Debug probe for capture runs: mode, score, best and simulated time.
+window.__probe = function () {
+  return state.mode + ' score=' + state.score + ' best=' + state.best + ' t=' + Math.round(state.time);
+};
+window.__crash = function () { return state.lastCrash || null; };
+
+if (CAPTURE) {
+  window.__renderAt(Number(params.get('t') || 0));
+} else {
+  resetRun();
+  state.mode = 'title';
+  let last = performance.now();
+  (function loop(now) {
+    const dt = Math.min(0.05, (now - last) / 1000);
+    last = now;
+    step(dt);
+    draw();
+    requestAnimationFrame(loop);
+  })(last);
+}
+</script>
+</body>
+</html>
